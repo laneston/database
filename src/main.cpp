@@ -288,42 +288,102 @@ static void checkAndPublishWarnings(const ModbusMasterMsg& msg, MqttClient& clie
   }
 }
 
-// 加载本地配置 plcLocalConfig.json
+// ---------- 加载本地配置 plcLocalConfig.json（优化版：带重试、完整性校验） ----------
 static bool loadPlcLocalConfig(const std::string& path)
 {
-  std::ifstream file(path);
-  if (!file.is_open()) {
-    LOG_ERROR("Failed to open plcLocalConfig: " + path);
-    return false;
-  }
-  try {
-    json root;
-    file >> root;
-    if (!root.contains("address") || !root["address"].is_string()) {
-      LOG_ERROR("plcLocalConfig missing 'address' field");
-      return false;
-    }
-    g_localAddr = root["address"].get<std::string>();
-    if (g_localAddr.length() != 12) {
-      LOG_ERROR("Invalid address length: " + g_localAddr + " (expect 12 hex chars)");
+  constexpr int MAX_RETRIES = 10;
+  constexpr int RETRY_INTERVAL_MS = 3000;
+
+  for (int attempt = 1; attempt <= MAX_RETRIES; ++attempt) {
+    std::ifstream file(path);
+    if (!file.is_open()) {
+      if (attempt < MAX_RETRIES) {
+        LOG_WARN("loadPlcLocalConfig: cannot open file (attempt " + std::to_string(attempt) + "/"
+                 + std::to_string(MAX_RETRIES) + "), retry in " + std::to_string(RETRY_INTERVAL_MS) + "ms");
+        std::this_thread::sleep_for(std::chrono::milliseconds(RETRY_INTERVAL_MS));
+        continue;
+      }
+      LOG_ERROR("loadPlcLocalConfig: cannot open file after " + std::to_string(MAX_RETRIES) + " attempts: " + path);
       return false;
     }
 
-    if (!root.contains("mode") || !root["mode"].is_string()) {
-      LOG_ERROR("plcLocalConfig missing 'mode' field");
+    // 读取全部内容，避免边写边读的半截文件
+    std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    file.close();
+
+    // 空文件直接重试
+    if (content.empty()) {
+      if (attempt < MAX_RETRIES) {
+        LOG_WARN("loadPlcLocalConfig: empty file (attempt " + std::to_string(attempt) + "/"
+                 + std::to_string(MAX_RETRIES) + "), retry...");
+        std::this_thread::sleep_for(std::chrono::milliseconds(RETRY_INTERVAL_MS));
+        continue;
+      }
+      LOG_ERROR("loadPlcLocalConfig: file is empty after all attempts: " + path);
       return false;
     }
-    g_deviceMode = root["mode"].get<std::string>();
 
-    LOG_INFO("Load plcLocalConfig success: address=" + g_localAddr + ", mode=" + g_deviceMode);
-    return true;
-  } catch (const json::parse_error& e) {
-    LOG_ERROR("Parse plcLocalConfig failed: " + std::string(e.what()));
-    return false;
-  } catch (const std::exception& e) {
-    LOG_ERROR("plcLocalConfig exception: " + std::string(e.what()));
-    return false;
+    // 解析JSON
+    try {
+      json root = json::parse(content);
+
+      // 校验 address 字段
+      if (!root.contains("address") || !root["address"].is_string()) {
+        if (attempt < MAX_RETRIES) {
+          LOG_WARN("loadPlcLocalConfig: missing 'address' field (attempt " + std::to_string(attempt) + "/"
+                   + std::to_string(MAX_RETRIES) + "), retry...");
+          std::this_thread::sleep_for(std::chrono::milliseconds(RETRY_INTERVAL_MS));
+          continue;
+        }
+        LOG_ERROR("loadPlcLocalConfig: missing 'address' field after all attempts");
+        return false;
+      }
+      std::string addr = root["address"].get<std::string>();
+      if (addr.length() != 12) {
+        LOG_ERROR("loadPlcLocalConfig: invalid address length: " + addr + " (expect 12 hex chars)");
+        return false;
+      }
+
+      // 校验 mode 字段
+      if (!root.contains("mode") || !root["mode"].is_string()) {
+        if (attempt < MAX_RETRIES) {
+          LOG_WARN("loadPlcLocalConfig: missing 'mode' field (attempt " + std::to_string(attempt) + "/"
+                   + std::to_string(MAX_RETRIES) + "), retry...");
+          std::this_thread::sleep_for(std::chrono::milliseconds(RETRY_INTERVAL_MS));
+          continue;
+        }
+        LOG_ERROR("loadPlcLocalConfig: missing 'mode' field after all attempts");
+        return false;
+      }
+      std::string mode = root["mode"].get<std::string>();
+      if (mode != "Master" && mode != "Slave") {
+        LOG_ERROR("loadPlcLocalConfig: invalid mode value: " + mode);
+        return false;
+      }
+
+      // 全部校验通过，赋值全局变量
+      g_localAddr = addr;
+      g_deviceMode = mode;
+      LOG_INFO("Load plcLocalConfig success: address=" + g_localAddr + ", mode=" + g_deviceMode + " (attempt "
+               + std::to_string(attempt) + ")");
+      return true;
+
+    } catch (const json::parse_error& e) {
+      if (attempt < MAX_RETRIES) {
+        LOG_WARN("loadPlcLocalConfig: JSON parse error (attempt " + std::to_string(attempt) + "/"
+                 + std::to_string(MAX_RETRIES) + "): " + std::string(e.what()) + ", retry...");
+        std::this_thread::sleep_for(std::chrono::milliseconds(RETRY_INTERVAL_MS));
+        continue;
+      }
+      LOG_ERROR("loadPlcLocalConfig: JSON parse error after all attempts: " + std::string(e.what()));
+      return false;
+    } catch (const std::exception& e) {
+      LOG_ERROR("loadPlcLocalConfig: unexpected error: " + std::string(e.what()));
+      return false;
+    }
   }
+
+  return false;
 }
 
 // 台账召测工作线程
