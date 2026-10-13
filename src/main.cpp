@@ -548,107 +548,86 @@ void tsQueryWorker(DataBaseManager& dbManager, MqttClient& mqttClient)
 bool parseModbusMsg(const json& j, ModbusMasterMsg& msg)
 {
   try {
-    // 基本字段校验
-    if (!j.contains("id") || !j["id"].is_number_integer()) {
-      printf("error file: %s, line num: %d\n", __FILE__, __LINE__);
-      return false;
-    }
+    // ---------- 基本字段校验（无需修改） ----------
+    if (!j.contains("id") || !j["id"].is_number_integer()) { return false; }
     msg.id = j["id"].get<int>();
 
-    if (!j.contains("channel") || !j["channel"].is_number_integer()) {
-      printf("error file: %s, line num: %d\n", __FILE__, __LINE__);
-      return false;
-    }
+    if (!j.contains("channel") || !j["channel"].is_number_integer()) { return false; }
     msg.channel = j["channel"].get<int>();
 
-    if (!j.contains("pdu_addr") || !j["pdu_addr"].is_number_integer()) {
-      printf("error file: %s, line num: %d\n", __FILE__, __LINE__);
-      return false;
-    }
+    if (!j.contains("pdu_addr") || !j["pdu_addr"].is_number_integer()) { return false; }
     msg.pdu_addr = j["pdu_addr"].get<int>();
 
-    if (!j.contains("pdu_func") || !j["pdu_func"].is_number_integer()) {
-      printf("error file: %s, line num: %d\n", __FILE__, __LINE__);
-      return false;
-    }
+    if (!j.contains("pdu_func") || !j["pdu_func"].is_number_integer()) { return false; }
     msg.pdu_func = j["pdu_func"].get<int>();
 
-    if (!j.contains("pdu_data") || !j["pdu_data"].is_string()) {
-      printf("error file: %s, line num: %d\n", __FILE__, __LINE__);
-      return false;
-    }
+    if (!j.contains("pdu_data") || !j["pdu_data"].is_string()) { return false; }
     msg.pdu_data = j["pdu_data"].get<std::string>();
 
-    if (!j.contains("timestamp") || !j["timestamp"].is_string()) {
-      printf("error file: %s, line num: %d\n", __FILE__, __LINE__);
-      return false;
-    }
+    if (!j.contains("timestamp") || !j["timestamp"].is_string()) { return false; }
     msg.timestamp = j["timestamp"].get<std::string>();
 
-    // register_map 解析（新结构：每个对象包含三个键）
-    if (!j.contains("register_map") || !j["register_map"].is_array()) {
-      printf("error file: %s, line num: %d\n", __FILE__, __LINE__);
-      return false;
-    }
-    msg.register_map.clear();
-    for (const auto& item : j["register_map"]) {
-      if (!item.is_object()) {
-        printf("error file: %s, line num: %d\n", __FILE__, __LINE__);
-        return false;
-      }
+    // ---------- register_map 解析 ----------
+    if (!j.contains("register_map") || !j["register_map"].is_array()) { return false; }
 
-      // 提取地址键名（如 "16"）和映射地址值（如 0）
-      int address = -1, map_addr = -1, value = -1;
+    msg.register_map.clear();
+
+    for (const auto& item : j["register_map"]) {
+      if (!item.is_object()) { return false; }
+
+      // ★ 关键修复：使用存在性标志替代 sentinel
+      bool has_address = false;
+      bool has_map_addr = false;
+      bool has_value = false;
+      bool has_description = false;
+
+      int address = 0;
+      int map_addr = 0;
+      int value = 0;
       std::string description;
 
-      // 遍历对象中的键值对
       for (auto it = item.begin(); it != item.end(); ++it) {
         const std::string& key = it.key();
+
         if (key == "value") {
-          if (!it.value().is_number_integer()) {
-            printf("error file: %s, line num: %d\n", __FILE__, __LINE__);
-            return false;
-          }
+          if (!it.value().is_number_integer()) { return false; }
           value = it.value().get<int>();
+          has_value = true;
         } else if (key == "description") {
-          if (!it.value().is_string()) {
-            printf("error file: %s, line num: %d\n", __FILE__, __LINE__);
-            return false;
-          }
+          if (!it.value().is_string()) { return false; }
           description = it.value().get<std::string>();
+          has_description = true;
         } else {
-          // 其他键视为地址键名，其值应为 map_addr
-          if (!it.value().is_number_integer()) {
-            printf("error file: %s, line num: %d\n", __FILE__, __LINE__);
+          // 其他键视为本地寄存器地址（字符串形式的数字，如 "0"、"4000"）
+          if (!it.value().is_number_integer()) { return false; }
+          try {
+            address = std::stoi(key);
+          } catch (...) {
             return false;
           }
-          address = std::stoi(key);
           map_addr = it.value().get<int>();
+          has_address = true;
+          has_map_addr = true;
         }
       }
 
-      // 必须同时包含 address, map_addr, value, description
-      if (address == -1 || map_addr == -1 || value == -1 || description.empty()) {
-        {
-          printf("error file: %s, line num: %d\n", __FILE__, __LINE__);
-          return false;
-        }
+      // 使用存在性标志进行校验
+      if (!has_address || !has_map_addr || !has_value || !has_description) {
+        printf("error file: %s, line num: %d\n", __FILE__, __LINE__);
+        return false;
       }
 
       ModbusMasterMsg::RegisterItem reg;
       reg.address = address;
       reg.map_addr = map_addr;
-      reg.value = value;
+      reg.value = value; // ← 可正确接收 -1
       reg.description = description;
       msg.register_map.push_back(reg);
     }
     return true;
   } catch (const std::exception& e) {
     LOG_WARN("JSON parse exception: " + std::string(e.what()));
-    {
-      printf("error file: %s, line num: %d\n", __FILE__, __LINE__);
-      return false;
-    }
+    return false;
   }
 }
 
