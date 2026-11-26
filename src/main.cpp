@@ -884,11 +884,24 @@ int main()
       size_t start_size = mq.size();
       if (start_size > 0) { LOG_INFO("Start flush queue, current size=" + std::to_string(start_size)); }
 
+      // 原 reader_thread 中的写入循环替换为以下代码
+      std::vector<ModbusMasterMsg> batchMsgs;
       ModbusMasterMsg msg;
       size_t processed = 0;
+
+      // 一次性取出队列中所有消息
       while (mq.read(msg)) {
-        if (!dbManager.writeMessage(msg)) { LOG_ERROR("DB write failed for msg id=" + std::to_string(msg.id)); }
+        batchMsgs.push_back(std::move(msg));
         processed++;
+      }
+
+      // 批量写入数据库（单事务包裹）
+      if (!batchMsgs.empty()) {
+        if (!dbManager.writeBatch(batchMsgs)) {
+          LOG_ERROR("Batch write failed, total msgs=" + std::to_string(batchMsgs.size()));
+        }
+        LOG_INFO("Batch flush completed, processed=" + std::to_string(processed)
+                 + ", remaining=" + std::to_string(mq.size()));
       }
 
       if (processed > 0) {

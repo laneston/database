@@ -1,14 +1,14 @@
-
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <map> // 新增：std::map 标准库头文件
 #include <sqlite3.h>
 #include <sstream>
 #include <sys/stat.h>
 
 #include "dbManager.h"
-#include "log_manager.hpp" // 假设已有日志宏 LOG_INFO/LOG_ERROR
+#include "log_manager.hpp"
 
 // Unix秒级时间戳 -> 数据库timestamp格式字符串（YYYYMMDDHHMMSS）
 static std::string unixToDbTs(uint64_t unixSec)
@@ -219,6 +219,73 @@ bool DataBaseManager::insertRow(sqlite3* db, const std::string& table, const Mod
   return success;
 }
 
+bool DataBaseManager::writeBatch(const std::vector<ModbusMasterMsg>& msgs)
+{
+  if (msgs.empty()) return true;
+
+  // 按通道分组：不同通道对应独立数据库连接，事务按连接隔离
+  std::map<int, std::vector<const ModbusMasterMsg*>> channelGroup;
+  for (const auto& msg : msgs) { channelGroup[msg.channel].push_back(&msg); }
+
+  bool allSuccess = true;
+  for (auto& pair : channelGroup) {
+    int channel = pair.first;
+    auto& msgList = pair.second;
+
+    sqlite3* db = getDbHandle(channel);
+    if (!db) {
+      LOG_ERROR("Batch write: no database for channel " + std::to_string(channel));
+      allSuccess = false;
+      continue;
+    }
+
+    // 开启通道级事务
+    char* errMsg = nullptr;
+    int rc = sqlite3_exec(db, "BEGIN;", nullptr, nullptr, &errMsg);
+    if (rc != SQLITE_OK) {
+      LOG_ERROR("Begin batch transaction failed, ch" + std::to_string(channel) + ": " + std::string(errMsg));
+      sqlite3_free(errMsg);
+      allSuccess = false;
+      continue;
+    }
+
+    bool channelOk = true;
+    for (const ModbusMasterMsg* msg : msgList) {
+      std::string date = getDateFromTimestamp(msg->timestamp);
+      if (date.empty()) {
+        LOG_ERROR("Batch write: invalid timestamp, msg id=" + std::to_string(msg->id));
+        channelOk = false;
+        continue;
+      }
+      // 表检查/创建在事务外完成
+      if (!ensureTableExists(db, date)) {
+        channelOk = false;
+        continue;
+      }
+      // 插入当前消息的所有寄存器
+      for (const auto& reg : msg->register_map) {
+        if (!insertRow(db, date, *msg, reg)) { channelOk = false; }
+      }
+    }
+
+    // 提交或回滚当前通道事务
+    if (channelOk) {
+      rc = sqlite3_exec(db, "COMMIT;", nullptr, nullptr, &errMsg);
+      if (rc != SQLITE_OK) {
+        LOG_ERROR("Commit batch transaction failed, ch" + std::to_string(channel) + ": " + std::string(errMsg));
+        sqlite3_free(errMsg);
+        allSuccess = false;
+      }
+    } else {
+      sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+      LOG_WARN("Batch write partial failed, ch" + std::to_string(channel) + ", rollback.");
+      allSuccess = false;
+    }
+  }
+
+  return allSuccess;
+}
+
 bool DataBaseManager::writeMessage(const ModbusMasterMsg& msg)
 {
   sqlite3* db = getDbHandle(msg.channel);
@@ -226,24 +293,45 @@ bool DataBaseManager::writeMessage(const ModbusMasterMsg& msg)
     LOG_ERROR("No database for channel " + std::to_string(msg.channel));
     return false;
   }
-
   std::string date = getDateFromTimestamp(msg.timestamp);
   if (date.empty()) {
     LOG_ERROR("Invalid timestamp in message id=" + std::to_string(msg.id));
     return false;
   }
-
+  // 表创建/检查必须在事务外执行（DDL会隐式提交事务）
   if (!ensureTableExists(db, date)) { return false; }
 
-  // 为每个 register_map 条目插入一行
+  // 开启显式事务
+  char* errMsg = nullptr;
+  int rc = sqlite3_exec(db, "BEGIN;", nullptr, nullptr, &errMsg);
+  if (rc != SQLITE_OK) {
+    LOG_ERROR("Begin transaction failed: " + std::string(errMsg));
+    sqlite3_free(errMsg);
+    return false;
+  }
+
+  // 循环插入所有寄存器条目
   bool allSuccess = true;
   for (const auto& reg : msg.register_map) {
     if (!insertRow(db, date, msg, reg)) {
       allSuccess = false;
-      // 继续尝试插入其他行，记录错误
+      // 单条失败不中断，继续插入其余条目
     }
   }
-  if (!allSuccess) { LOG_ERROR("Failed to write all rows for message id=" + std::to_string(msg.id)); }
+
+  // 全部成功则提交，否则回滚
+  if (allSuccess) {
+    rc = sqlite3_exec(db, "COMMIT;", nullptr, nullptr, &errMsg);
+    if (rc != SQLITE_OK) {
+      LOG_ERROR("Commit transaction failed: " + std::string(errMsg));
+      sqlite3_free(errMsg);
+      return false;
+    }
+  } else {
+    sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+    LOG_ERROR("Write msg id=" + std::to_string(msg.id) + " failed, transaction rollback.");
+  }
+
   return allSuccess;
 }
 

@@ -60,6 +60,13 @@ public:
    */
   bool selectByIdAndChannel(int channel, int id, ModbusMasterMsg& outMsg);
 
+  /**
+   * @brief 批量写入多条消息（按通道分库单事务包裹，大幅提升批量落库性能）
+   * @param msgs 消息列表
+   * @return 全部成功返回 true，任意通道/消息失败返回 false
+   */
+  bool writeBatch(const std::vector<ModbusMasterMsg>& msgs);
+
 private:
   // 获取指定通道的数据库句柄（若未打开则打开）
   sqlite3* getDbHandle(int channel);
