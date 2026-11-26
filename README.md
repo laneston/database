@@ -201,3 +201,12 @@ modbusMaster/database/report/data {"channel":1,"id":196,"pdu_addr":1,"pdu_data":
 修改附件中的文件，将告警信息 MQTT 报文 database/allapp/notify/warning 的 payload 从 `{"addr":"5FE158680053","register":1,"threshold":-10,"timestamp":1789979970,"token":15889,"value":-15}` 修改为 `{"addr":"5FE158680053","deep": 0,"register":1,"threshold":-10,"timestamp":1789979980,"token":36620,"value":-15}`，在 JSON 报文格式中，增加1个 "deep" 字段，键值默认为 0 
 
 
+
+
+
+## BUG 处理
+
+1. 当前现象为：当 MQTT 主题报文 `modbusMaster/database/report/data` 以每秒 1 个报文帧的频率发送至总线，sqlite 数据库中会丢失每分钟 0 秒前后的数据。譬如将 CHANNEL01.db 从网关中拷贝到 PC 上使用 navicat 工具打开查看，会发现大约 6:45 到 7:15 之间的数据会丢失；
+2. 如果将 MQTT 主题报文 `modbusMaster/database/report/data` 以 10 秒 1 个报文帧的频率发送至总线，问题就消失；
+3. 结合附件中的 .h/cpp 代码文件和下述程序运行日志分析问题的原因，无需输出解决方案的代码；
+

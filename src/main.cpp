@@ -54,6 +54,11 @@ DevListMsg g_queryDevList; // 点表队列，存储数据库查询结果
 std::string g_localAddr;   // 本地设备地址缓存（address_tmp）
 std::string g_deviceMode;  // 运行模式 Master/Slave
 
+// ---------- 队列与落库策略配置 ----------
+static constexpr size_t QUEUE_CAPACITY = 1000;            // 队列总容量（适配1秒/帧高频率场景）
+static constexpr size_t QUEUE_FLUSH_THRESHOLD = 700;      // 落库触发阈值（70%占用率即触发）
+static constexpr int QUEUE_FLUSH_MAX_INTERVAL_MS = 10000; // 最长落库间隔（10秒兜底）
+
 // 同步控制
 std::mutex g_tsMutex;
 std::condition_variable g_tsCv;
@@ -672,7 +677,7 @@ int main()
 
   DataBaseManager dbManager(2, 10, "/root/data");
 
-  MessageQueue mq(100);
+  MessageQueue mq(QUEUE_CAPACITY, false);
 
   MqttClient client("database_reader");
   client.setServer("localhost", 1883);
@@ -762,17 +767,22 @@ int main()
         json j = json::parse(payload);
         ModbusMasterMsg msg;
         if (parseModbusMsg(j, msg)) {
-          // 将 modbusmap.json 中的阈值信息绑定到每条寄存器记录
           applyThresholds(msg);
-
-          // 新增：实时阈值校验并发布告警（不等待队列批次处理，满足"实时性"需求）
-          // 注意：告警的去重由 checkAndPublishWarnings 内部的 5 秒最小间隔保证
           checkAndPublishWarnings(msg, client);
 
-          // 再入队等待写库（数据库写入允许稍后批量处理）
-          mq.write(msg);
-          LOG_INFO("Enqueued msg id=" + std::to_string(msg.id)
-                   + ", registers=" + std::to_string(msg.register_map.size()));
+          // 入队并校验结果
+          if (!mq.write(msg)) {
+            LOG_ERROR("Enqueue failed! Queue full, msg id=" + std::to_string(msg.id) + ", timestamp=" + msg.timestamp);
+          } else {
+            LOG_INFO("Enqueued msg id=" + std::to_string(msg.id)
+                     + ", registers=" + std::to_string(msg.register_map.size()));
+
+            // 达到阈值则主动唤醒落库线程
+            if (mq.size() >= QUEUE_FLUSH_THRESHOLD) {
+              std::lock_guard<std::mutex> lock(g_mutex);
+              g_cv.notify_one();
+            }
+          }
         } else {
           LOG_WARN("Invalid message format, discarded.");
         }
@@ -855,50 +865,46 @@ int main()
   // MQTT 运行线程
   std::thread mqtt_thread([&client]() { client.run(); });
 
-  // 定时读取线程（每 60 秒清空队列并打印，可被 reboot 请求唤醒）
+  // 定时读取线程（自适应刷新：阈值触发 + 定时兜底 + reboot主动唤醒）
   std::thread reader_thread([&mq, &dbManager, &client]() {
+    LOG_INFO("Reader thread started, capacity=" + std::to_string(QUEUE_CAPACITY)
+             + ", flush threshold=" + std::to_string(QUEUE_FLUSH_THRESHOLD)
+             + ", max interval=" + std::to_string(QUEUE_FLUSH_MAX_INTERVAL_MS) + "ms");
+
     while (g_running) {
-      // 等待 60 秒或被条件变量唤醒
       {
         std::unique_lock<std::mutex> lock(g_mutex);
-        if (!g_need_flush) {
-          g_cv.wait_for(lock, std::chrono::seconds(60), [] { return g_need_flush || !g_running; });
-        }
+        // 等待唤醒条件：主动reboot请求 / 队列达阈值 / 定时兜底 / 程序退出
+        g_cv.wait_for(lock, std::chrono::milliseconds(QUEUE_FLUSH_MAX_INTERVAL_MS),
+                      [&]() { return g_need_flush || mq.size() >= QUEUE_FLUSH_THRESHOLD || !g_running; });
         if (!g_running) break;
       }
 
-      // 执行一轮队列处理
-      size_t count = mq.size();
-      LOG_INFO("Queue size before reading: " + std::to_string(count));
+      // 批量取出并落库
+      size_t start_size = mq.size();
+      if (start_size > 0) { LOG_INFO("Start flush queue, current size=" + std::to_string(start_size)); }
+
       ModbusMasterMsg msg;
+      size_t processed = 0;
       while (mq.read(msg)) {
-        // 写入数据库
         if (!dbManager.writeMessage(msg)) { LOG_ERROR("DB write failed for msg id=" + std::to_string(msg.id)); }
-        std::ostringstream oss;
-        oss << "Read msg id=" << msg.id << ", channel=" << msg.channel << ", pdu_addr=" << msg.pdu_addr
-            << ", pdu_func=" << msg.pdu_func << ", pdu_data=" << msg.pdu_data << ", timestamp=" << msg.timestamp
-            << ", registers_count=" << msg.register_map.size();
-        LOG_INFO(oss.str());
-
-        // 可选：打印每个寄存器详情
-        for (const auto& reg : msg.register_map) {
-          LOG_INFO("  reg: address=" + std::to_string(reg.address) + ", map_addr=" + std::to_string(reg.map_addr)
-                   + ", value=" + std::to_string(reg.value) + ", desc=" + reg.description);
-        }
-        // 注意：告警校验已移至 MQTT 回调中实时执行，此处不再重复调用，
-        //       以避免同一帧触发两次告警（一次实时、一次延迟）。
+        processed++;
       }
-      LOG_INFO("Queue reading completed.");
 
-      LOG_INFO("Data flushed to disk.");
+      if (processed > 0) {
+        LOG_INFO("Queue flush completed, processed=" + std::to_string(processed)
+                 + ", remaining=" + std::to_string(mq.size()));
+      }
 
-      // 重置标志并通知等待的线程
+      // 处理reboot请求的同步响应
       {
         std::lock_guard<std::mutex> lock(g_mutex);
-        g_need_flush = false;
-        g_flush_completed = true;
+        if (g_need_flush) {
+          g_need_flush = false;
+          g_flush_completed = true;
+          g_cv.notify_all();
+        }
       }
-      g_cv.notify_all();
     }
     LOG_INFO("Reader thread exiting.");
   });

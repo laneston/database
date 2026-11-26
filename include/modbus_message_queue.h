@@ -56,8 +56,12 @@ struct ModbusMasterMsg {
 // 环形消息队列类（线程安全）
 class MessageQueue {
 public:
-  // 构造函数：指定队列容量（大小固定）
-  explicit MessageQueue(size_t capacity);
+  /**
+   * @brief 构造函数
+   * @param capacity 队列总容量
+   * @param overwrite_on_full 队列满时是否覆盖最早数据（默认关闭，避免静默丢数）
+   */
+  explicit MessageQueue(size_t capacity, bool overwrite_on_full = false);
 
   // 禁止拷贝和赋值
   MessageQueue(const MessageQueue&) = delete;
@@ -74,7 +78,7 @@ public:
 
   // 查询当前队列中的报文数量
   size_t size() const;
-
+  size_t capacity() const; ///< 获取队列总容量
   // 清空队列（可选）
   void clear();
 
@@ -84,6 +88,7 @@ private:
   size_t tail_;                         // 指向下一个可写位置
   size_t count_;                        // 当前有效节点数
   mutable std::mutex mutex_;            // 互斥锁（保护所有成员）
+  bool overwrite_on_full_;              ///< 满时覆盖开关
 };
 
 #endif // MODBUS_MESSAGE_QUEUE_H
